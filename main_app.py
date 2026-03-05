@@ -340,17 +340,16 @@ User ──► Gradio UI (main_app.py)
 
 
 # ── Application builder ───────────────────────────────────────────────────────
+_THEME = gr.themes.Soft(
+    primary_hue=gr.themes.colors.indigo,
+    secondary_hue=gr.themes.colors.purple,
+    neutral_hue=gr.themes.colors.slate,
+    font=[gr.themes.GoogleFont("Inter"), "ui-sans-serif", "system-ui"],
+)
+
+
 def build_app() -> gr.Blocks:
-    with gr.Blocks(
-        css=CSS,
-        title=APP_TITLE,
-        theme=gr.themes.Soft(
-            primary_hue=gr.themes.colors.indigo,
-            secondary_hue=gr.themes.colors.purple,
-            neutral_hue=gr.themes.colors.slate,
-            font=[gr.themes.GoogleFont("Inter"), "ui-sans-serif", "system-ui"],
-        ),
-    ) as demo:
+    with gr.Blocks(title=APP_TITLE) as demo:
 
         # ════════════════════════════════════════════════════════════════════
         # OUTER LAYOUT: narrow sidebar + wide content area
@@ -532,6 +531,10 @@ def build_app() -> gr.Blocks:
 # ── Entry point ───────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import argparse
+    import sys
+    # Fix Windows console encoding so emoji in banner prints correctly
+    if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     parser = argparse.ArgumentParser(
         description=f"{APP_TITLE} v{APP_VERSION}",
@@ -559,4 +562,6 @@ if __name__ == "__main__":
         share=args.share,
         debug=args.debug,
         show_error=True,
+        theme=_THEME,
+        css=CSS,
     )

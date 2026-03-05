@@ -14,7 +14,7 @@ langchain-google-genai>=2.0.0     # Gemini
 langchain-ollama>=0.2.0           # Local Ollama
 
 # ─── Embeddings ───────────────────────────────────────────────────────────────
-sentence-transformers>=3.0.0      # Local free embeddings (fallback)
+sentence-transformers>=3.0.0      # Local free embeddings (Anthropic fallback)
 tiktoken>=0.7.0                   # Token counting
 
 # ─── Vector Stores ────────────────────────────────────────────────────────────
@@ -24,15 +24,7 @@ faiss-cpu>=1.8.0
 # ─── Document Loaders & Splitters ─────────────────────────────────────────────
 pypdf>=4.0.0
 docx2txt>=0.8
-unstructured>=0.15.0
 rank_bm25>=0.2.2                  # BM25 sparse retrieval (hybrid RAG)
-
-# ─── Reranking ────────────────────────────────────────────────────────────────
-sentence-transformers>=3.0.0      # Cross-encoder reranking
-
-# ─── Evaluation ───────────────────────────────────────────────────────────────
-ragas>=0.2.0
-datasets>=3.0.0
 
 # ─── Observability ────────────────────────────────────────────────────────────
 langfuse>=3.0.0
@@ -41,8 +33,15 @@ langfuse>=3.0.0
 numpy>=1.26
 pandas>=2.0
 plotly>=5.0
-scikit-learn>=1.4.0               # PCA / UMAP for embedding viz
+scikit-learn>=1.4.0               # PCA for embedding visualisation
 
 # ─── Utilities ────────────────────────────────────────────────────────────────
 python-dotenv>=1.0.0
 httpx>=0.27.0
+
+# ─── Optional: Evaluation (install separately if needed) ──────────────────────
+# ragas pulls in scikit-network which requires C++ Build Tools on Windows.
+# Install with:  pip install ragas datasets --no-build-isolation
+# or install C++ Build Tools first: https://visualstudio.microsoft.com/visual-cpp-build-tools/
+# ragas>=0.2.0
+# datasets>=3.0.0

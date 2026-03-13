@@ -99,13 +99,18 @@ def run_similarity(sentences_raw, query,
               "base_url": base_url, "temperature": temperature}
     ok, err = validate_config(config)
     if not ok:
-        return error_md(err), None
+        yield error_md(err), None
+        return
 
     sentences = [s.strip() for s in sentences_raw.strip().split("\n") if s.strip()]
     if len(sentences) < 2:
-        return error_md("Enter at least 2 sentences (one per line)."), None
+        yield error_md("Enter at least 2 sentences (one per line)."), None
+        return
     if not query.strip():
-        return error_md("Enter a query sentence."), None
+        yield error_md("Enter a query sentence."), None
+        return
+
+    yield "*⏳ Computing embeddings…*", None
 
     try:
         import numpy as np
@@ -149,12 +154,12 @@ def run_similarity(sentences_raw, query,
                               paper_bgcolor="#1e1e2e",
                               plot_bgcolor="#1e1e2e",
                               font_color="white")
-            return result_md, fig
+            yield result_md, fig
         except Exception:
-            return result_md, None
+            yield result_md, None
 
     except Exception as e:
-        return error_md(str(e)), None
+        yield error_md(str(e)), None
 
 
 def build_tab(model_components: dict):

@@ -3,7 +3,7 @@ Module 3 — Chunking Strategies (all strategies + comparison dashboard)
 """
 import gradio as gr
 from utils.ui_components import theory_card, code_card, error_md
-from utils.llm_factory import get_embeddings, validate_config
+from utils.llm_factory import get_embeddings
 
 THEORY = """
 ## ✂️ Chunking Strategies for RAG
@@ -137,7 +137,11 @@ retriever = ParentDocumentRetriever(
 def run_chunking_compare(text, chunk_size, overlap,
                          provider, model, api_key, base_url, temperature):
     if not text.strip():
-        return "Please enter some text.", None
+        yield "Please enter some text.", None
+        return
+
+    config = {"provider": provider, "model": model, "api_key": api_key,
+              "base_url": base_url, "temperature": temperature}
 
     try:
         from langchain_text_splitters import (
@@ -157,7 +161,12 @@ def run_chunking_compare(text, chunk_size, overlap,
                 chunk_size=chunk_size, chunk_overlap=overlap),
             "Markdown-Aware": MarkdownTextSplitter(
                 chunk_size=chunk_size, chunk_overlap=overlap),
+            "Document-Aware": RecursiveCharacterTextSplitter(
+                chunk_size=chunk_size, chunk_overlap=overlap,
+                separators=["\n## ", "\n### ", "\n#### ", "\n\n", "\n", " ", ""]),
         }
+
+        yield "*⏳ Running Fixed-Size, Recursive, Markdown, and Document-Aware splitters…*", None
 
         results = {}
         for name, splitter in strategies.items():
@@ -171,15 +180,68 @@ def run_chunking_compare(text, chunk_size, overlap,
                 "chunks": chunks[:3],
             }
 
+        # Hierarchical chunking: parent chunks (3× size) → child chunks (standard size)
+        yield "*⏳ Running Hierarchical Chunking…*", None
+        parent_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=chunk_size * 3, chunk_overlap=overlap)
+        child_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=chunk_size, chunk_overlap=overlap)
+        parent_chunks = parent_splitter.split_documents(doc)
+        child_chunks: list = []
+        for p in parent_chunks:
+            child_chunks.extend(child_splitter.split_documents([p]))
+        child_sizes = [len(c.page_content) for c in child_chunks]
+        results["Hierarchical"] = {
+            "count": len(child_chunks),
+            "avg":   round(sum(child_sizes) / len(child_sizes)) if child_sizes else 0,
+            "min":   min(child_sizes) if child_sizes else 0,
+            "max":   max(child_sizes) if child_sizes else 0,
+            "chunks": child_chunks[:3],
+            "note_extra": f"{len(parent_chunks)} parent → {len(child_chunks)} child chunks",
+        }
+
+        # Semantic chunking (uses local HuggingFace embeddings — no API key needed)
+        yield "*⏳ Running Semantic Chunking (embedding sentences)…*", None
+        try:
+            from langchain_experimental.text_splitter import SemanticChunker
+            embs = get_embeddings(config)
+            semantic_splitter = SemanticChunker(
+                embeddings=embs,
+                breakpoint_threshold_type="percentile",
+            )
+            sem_chunks = semantic_splitter.create_documents([text])
+            sem_sizes = [len(c.page_content) for c in sem_chunks]
+            results["Semantic"] = {
+                "count": len(sem_chunks),
+                "avg":   round(sum(sem_sizes) / len(sem_sizes)) if sem_sizes else 0,
+                "min":   min(sem_sizes) if sem_sizes else 0,
+                "max":   max(sem_sizes) if sem_sizes else 0,
+                "chunks": sem_chunks[:3],
+            }
+        except Exception as sem_err:
+            results["Semantic"] = {
+                "count": 0, "avg": 0, "min": 0, "max": 0,
+                "chunks": [],
+                "note": f"Semantic chunking error: {sem_err}",
+            }
+
         # Summary markdown
         md = "### 📊 Strategy Comparison\n\n"
         md += "| Strategy | Chunks | Avg Chars | Min | Max |\n"
         md += "|----------|--------|-----------|-----|-----|\n"
         for name, r in results.items():
-            md += f"| **{name}** | {r['count']} | {r['avg']} | {r['min']} | {r['max']} |\n"
+            note = r.get("note", "")
+            extra = f" _{r['note_extra']}_" if r.get("note_extra") else ""
+            if note:
+                md += f"| **{name}** | — | — | — | — | _{note}_ |\n"
+            else:
+                md += f"| **{name}** | {r['count']}{extra} | {r['avg']} | {r['min']} | {r['max']} |\n"
 
         md += "\n\n### 👀 Sample Chunks (first 3)\n\n"
         for name, r in results.items():
+            if r.get("note"):
+                md += f"**{name}:** _{r['note']}_\n\n"
+                continue
             md += f"**{name}:**\n"
             for i, c in enumerate(r["chunks"], 1):
                 preview = c.page_content[:150].replace("\n", " ")
@@ -187,22 +249,22 @@ def run_chunking_compare(text, chunk_size, overlap,
             md += "\n"
 
         # Plotly bar chart
-        names = list(results.keys())
-        counts = [r["count"] for r in results.values()]
-        avgs   = [r["avg"]   for r in results.values()]
+        chart_names = [n for n in results if not results[n].get("note")]
+        counts = [results[n]["count"] for n in chart_names]
+        avgs   = [results[n]["avg"]   for n in chart_names]
 
         fig = go.Figure()
-        fig.add_bar(name="Chunk Count", x=names, y=counts, marker_color="#6366F1")
-        fig.add_bar(name="Avg Chunk Size (chars)", x=names, y=avgs, marker_color="#F59E0B")
+        fig.add_bar(name="Chunk Count", x=chart_names, y=counts, marker_color="#6366F1")
+        fig.add_bar(name="Avg Chunk Size (chars)", x=chart_names, y=avgs, marker_color="#F59E0B")
         fig.update_layout(
             barmode="group", title="Strategy Comparison",
             paper_bgcolor="#1e1e2e", plot_bgcolor="#1e1e2e",
             font_color="white", height=350,
         )
-        return md, fig
+        yield md, fig
 
     except Exception as e:
-        return error_md(str(e)), None
+        yield error_md(str(e)), None
 
 
 def build_tab(model_components: dict):

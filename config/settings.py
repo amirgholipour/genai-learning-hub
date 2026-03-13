@@ -42,7 +42,7 @@ PROVIDERS: dict[str, dict] = {
         "key_label": "Google AI API Key",
         "key_placeholder": "AIza...",
         "needs_base_url": False,
-        "embedding_model": "models/text-embedding-004",
+        "embedding_model": "models/embedding-001",
         "color": "#4285F4",
     },
     "ollama": {

@@ -3,6 +3,7 @@ Module 8 — Memory Systems (Buffer, Vector Store, Entity, Summary)
 """
 import gradio as gr
 from utils.llm_factory import get_llm, get_embeddings, validate_config
+from utils.document_utils import build_chroma_store
 from utils.ui_components import theory_card, code_card, error_md
 
 THEORY = """
@@ -93,54 +94,77 @@ Context = summary + last N raw turns
 
 CODE_EXAMPLE = '''
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from langchain_core.output_parsers import StrOutputParser
+
+llm   = ChatOpenAI(model="gpt-4o-mini")
+chain = llm | StrOutputParser()
+
+# ── 1. Buffer Memory (keep full history in a list) ───────────────────────────
+history = []
+def chat_buffer(user_input: str) -> str:
+    history.append(HumanMessage(content=user_input))
+    messages = [SystemMessage(content="You are a helpful assistant.")] + history
+    response = chain.invoke(messages)
+    history.append(AIMessage(content=response))
+    return response
+
+chat_buffer("Hi, I'm Alex!")
+chat_buffer("What's my name?")       # → "Alex"
+
+# ── 2. Window Memory (last N turns only) ─────────────────────────────────────
+def chat_window(user_input: str, window: int = 6) -> str:
+    history.append(HumanMessage(content=user_input))
+    recent = history[-window:]        # keep only last N messages
+    messages = [SystemMessage(content="You are a helpful assistant.")] + recent
+    response = chain.invoke(messages)
+    history.append(AIMessage(content=response))
+    return response
+
+# ── 3. Summary Memory (compress old turns into a summary) ───────────────────
+def chat_summary(user_input: str) -> str:
+    history.append(HumanMessage(content=user_input))
+    if len(history) > 8:
+        old = history[:-4]
+        summary_text = "\\n".join(
+            f"{'User' if isinstance(m, HumanMessage) else 'AI'}: {m.content[:100]}"
+            for m in old
+        )
+        summary = chain.invoke([
+            SystemMessage(content="Summarise this conversation in 2-3 sentences:"),
+            HumanMessage(content=summary_text),
+        ])
+        context = [SystemMessage(content=f"Summary of earlier conversation: {summary}")] + history[-4:]
+    else:
+        context = history
+    messages = [SystemMessage(content="You are a helpful assistant.")] + context
+    response = chain.invoke(messages)
+    history.append(AIMessage(content=response))
+    return response
+
+# ── 4. Vector Store Memory (semantic recall) ─────────────────────────────────
 from langchain_community.vectorstores import Chroma
-from langchain.memory import (
-    ConversationBufferMemory,
-    ConversationSummaryMemory,
-    ConversationEntityMemory,
-    VectorStoreRetrieverMemory,
-)
-from langchain.chains import ConversationChain
-from langchain_core.prompts import PromptTemplate
 
-llm = ChatOpenAI(model="gpt-4o-mini")
+embs = OpenAIEmbeddings()
+vs   = Chroma(collection_name="chat_memory", embedding_function=embs)
 
-# ── 1. Buffer Memory ──────────────────────────────────────────────────────────
-buffer_memory = ConversationBufferMemory()
-chain_buffer  = ConversationChain(llm=llm, memory=buffer_memory, verbose=True)
-chain_buffer.predict(input="Hi, I'm Alex!")
-chain_buffer.predict(input="What's my name?")          # → "Alex"
+# Store a fact
+vs.add_texts(["User said: I am a vegetarian."])
 
-# ── 2. Summary Memory ─────────────────────────────────────────────────────────
-summary_memory = ConversationSummaryMemory(llm=llm)
-chain_summary  = ConversationChain(llm=llm, memory=summary_memory)
-for msg in long_conversation:
-    chain_summary.predict(input=msg)
-print(summary_memory.buffer)                           # rolling summary
-
-# ── 3. Entity Memory ──────────────────────────────────────────────────────────
-entity_memory = ConversationEntityMemory(llm=llm)
-chain_entity  = ConversationChain(llm=llm, memory=entity_memory)
-chain_entity.predict(input="Tell me about Apple Inc.")
-chain_entity.predict(input="Who founded it?")
-print(entity_memory.entity_store.store)                # {"Apple": {...}}
-
-# ── 4. Vector Store Memory ────────────────────────────────────────────────────
-embs     = OpenAIEmbeddings()
-vs       = Chroma(collection_name="chat_memory", embedding_function=embs)
-retriever = vs.as_retriever(search_kwargs={"k": 3})
-vs_memory = VectorStoreRetrieverMemory(retriever=retriever)
-
-vs_memory.save_context(
-    {"input":  "I am a vegetarian."},
-    {"output": "I'll remember that."},
-)
-vs_memory.load_memory_variables({"prompt": "What food should I avoid?"})
-# → returns facts about vegetarianism from vector store
+# Recall relevant memories before answering
+query = "What food should I avoid?"
+memories = vs.similarity_search(query, k=3)
+context = "\\n".join(m.page_content for m in memories)
+response = chain.invoke([
+    SystemMessage(content=f"Relevant memories:\\n{context}"),
+    HumanMessage(content=query),
+])
 '''
 
 # ── Per-session in-memory chat histories ─────────────────────────────────────
-_chat_stores: dict[str, list] = {}
+_chat_stores:     dict[str, list]   = {}
+_entity_knowledge: dict[str, dict]  = {}   # entity memory: session → {name: description}
+_vec_mem_stores:   dict[str, object] = {}  # vector memory: session → FAISS store
 
 
 def chat_with_memory(user_msg, session_id, memory_type,
@@ -197,6 +221,32 @@ def chat_with_memory(user_msg, session_id, memory_type,
                 context_messages = msg_history
             sys_ctx = "You are a helpful assistant. Use the conversation summary for context."
 
+        elif memory_type == "entity":
+            entity_dict = _entity_knowledge.get(session_id, {})
+            entity_ctx  = "\n".join(f"- {k}: {v}" for k, v in entity_dict.items()) or "None yet."
+            sys_ctx = f"You are a helpful assistant. Known entities:\n{entity_ctx}"
+            context_messages = msg_history[-4:]
+
+        elif memory_type == "vector":
+            from langchain_core.documents import Document
+            store_key = f"vec_{session_id}"
+            if store_key not in _vec_mem_stores and msg_history:
+                embs = get_embeddings(config)
+                docs = [
+                    Document(page_content=f"User: {msg_history[i].content}\nAI: {msg_history[i+1].content}")
+                    for i in range(0, len(msg_history) - 1, 2)
+                ]
+                if docs:
+                    _vec_mem_stores[store_key] = build_chroma_store(
+                        docs, embs, collection_name=store_key)
+            if store_key in _vec_mem_stores:
+                mem_docs = _vec_mem_stores[store_key].similarity_search(user_msg, k=3)
+                mem_ctx  = "\n\n".join(d.page_content for d in mem_docs)
+                sys_ctx  = f"You are a helpful assistant. Relevant past conversation:\n{mem_ctx}"
+            else:
+                sys_ctx = "You are a helpful assistant."
+            context_messages = []
+
         elif memory_type == "no_memory":
             context_messages = []
             sys_ctx = "You are a helpful assistant with NO conversation memory."
@@ -207,6 +257,26 @@ def chat_with_memory(user_msg, session_id, memory_type,
 
         messages = [SystemMessage(content=sys_ctx)] + list(context_messages) + [HumanMessage(content=user_msg)]
         response = parser.invoke(llm.invoke(messages))
+
+        # Entity memory: extract new entities from this exchange and update knowledge store
+        if memory_type == "entity":
+            try:
+                import json
+                extract_prompt = (
+                    "Extract named entities (people, places, companies, products) from this text "
+                    "as a JSON dict {\"name\": \"brief description\"}. Return {} if none found.\n\n"
+                    f"Text: {user_msg} {response}"
+                )
+                raw = (ChatPromptTemplate.from_template("{t}") | llm | StrOutputParser()).invoke(
+                    {"t": extract_prompt})
+                new_entities = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+                _entity_knowledge.setdefault(session_id, {}).update(new_entities)
+            except Exception:
+                pass
+
+        # Vector memory: invalidate store so it's rebuilt on next turn with new exchange included
+        if memory_type == "vector":
+            _vec_mem_stores.pop(f"vec_{session_id}", None)
 
         msg_history.append(HumanMessage(content=user_msg))
         msg_history.append(AIMessage(content=response))
@@ -223,6 +293,8 @@ def chat_with_memory(user_msg, session_id, memory_type,
 
 def clear_session(session_id):
     _chat_stores.pop(session_id, None)
+    _entity_knowledge.pop(session_id, None)
+    _vec_mem_stores.pop(f"vec_{session_id}", None)
     return [], []
 
 
@@ -245,6 +317,8 @@ def build_tab(model_components: dict):
                     ("📋 Buffer (full history)", "buffer"),
                     ("🪟 Window (last 3 turns)", "window"),
                     ("📝 Summary (compressed)", "summary"),
+                    ("👤 Entity (named entities)", "entity"),
+                    ("🔢 Vector Store (semantic)", "vector"),
                     ("❌ No Memory (stateless)", "no_memory"),
                 ],
                 value="buffer",

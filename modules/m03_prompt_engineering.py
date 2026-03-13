@@ -134,9 +134,13 @@ def run_prompt_comparison(technique, user_input, system_prompt,
               "base_url": base_url, "temperature": temperature}
     ok, err = validate_config(config)
     if not ok:
-        return error_md(err), error_md(err)
+        yield error_md(err), error_md(err)
+        return
     if not user_input.strip():
-        return error_md("Please enter a prompt."), ""
+        yield error_md("Please enter a prompt."), ""
+        return
+
+    yield "*⏳ Running basic prompt…*", "*⏳ Waiting…*"
 
     try:
         from langchain_core.messages import SystemMessage, HumanMessage
@@ -149,6 +153,8 @@ def run_prompt_comparison(technique, user_input, system_prompt,
         if system_prompt.strip():
             basic_msgs.insert(0, SystemMessage(content=system_prompt))
         basic = chain.invoke(basic_msgs)
+
+        yield basic, "*⏳ Running enhanced prompt…*"
 
         # Enhanced with CoT or structure
         enhanced_prompt = user_input
@@ -171,10 +177,10 @@ def run_prompt_comparison(technique, user_input, system_prompt,
             enhanced_msgs.insert(0, SystemMessage(content=system_prompt))
         enhanced = chain.invoke(enhanced_msgs)
 
-        return basic, enhanced
+        yield basic, enhanced
 
     except Exception as e:
-        return error_md(str(e)), ""
+        yield error_md(str(e)), ""
 
 
 def build_tab(model_components: dict):

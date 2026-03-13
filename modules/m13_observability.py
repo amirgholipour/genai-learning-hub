@@ -143,9 +143,13 @@ def run_with_tracing(question, langfuse_pk, langfuse_sk, langfuse_host,
               "base_url": base_url, "temperature": temperature}
     ok, err = validate_config(config)
     if not ok:
-        return error_md(err), ""
+        yield error_md(err), ""
+        return
     if not question.strip():
-        return error_md("Enter a question."), ""
+        yield error_md("Enter a question."), ""
+        return
+
+    yield "*⏳ Running traced LLM call…*", ""
 
     try:
         from langchain_core.prompts import ChatPromptTemplate
@@ -202,10 +206,10 @@ def run_with_tracing(question, langfuse_pk, langfuse_sk, langfuse_host,
         trace_info += f"**💰 Estimated Cost** (gpt-4o-mini): ~$0.00002 per call\n\n"
         trace_info += f"**📈 Langfuse Dashboard** → Traces → View span waterfall"
 
-        return answer, trace_info
+        yield answer, trace_info
 
     except Exception as e:
-        return error_md(str(e)), ""
+        yield error_md(str(e)), ""
 
 
 def build_tab(model_components: dict):

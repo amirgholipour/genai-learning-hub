@@ -165,25 +165,31 @@ def run_multi_agent(task, mode, provider, model, api_key, base_url, temperature)
               "base_url": base_url, "temperature": temperature}
     ok, err = validate_config(config)
     if not ok:
-        return error_md(err)
+        yield error_md(err)
+        return
     if not task.strip():
-        return error_md("Enter a task.")
+        yield error_md("Enter a task.")
+        return
+
+    yield "*⏳ Running agents…*"
 
     try:
         from langchain_core.prompts import ChatPromptTemplate
         from langchain_core.output_parsers import StrOutputParser
 
         llm = get_llm({**config, "temperature": 0.3})
-        chain = lambda tmpl, **kw: (ChatPromptTemplate.from_template(tmpl) | llm | StrOutputParser()).invoke(kw)
-        output = ""
+        call = lambda tmpl, **kw: (ChatPromptTemplate.from_template(tmpl) | llm | StrOutputParser()).invoke(kw)
 
         if mode == "supervisor":
-            research  = chain("You are a Research Agent. Research this topic thoroughly:\n{t}", t=task)
-            draft     = chain("You are a Writer Agent. Write a structured piece based on:\nResearch: {r}\nTopic: {t}", r=research, t=task)
-            critique  = chain("You are a Critic Agent. Critique and improve:\n{d}", d=draft)
-            final     = chain("You are a Synthesis Agent. Produce the final version incorporating critique.\nDraft: {d}\nCritique: {c}", d=draft, c=critique)
-
-            output = (
+            yield "*⏳ Research Agent working…*"
+            research = call("You are a Research Agent. Research this topic thoroughly:\n{t}", t=task)
+            yield f"### 🔬 Research Agent\n\n{research}\n\n---\n*⏳ Writer Agent working…*"
+            draft = call("You are a Writer Agent. Write a structured piece based on:\nResearch: {r}\nTopic: {t}", r=research, t=task)
+            yield f"### 🔬 Research Agent\n\n{research}\n\n---\n### ✍️ Writer Agent\n\n{draft}\n\n---\n*⏳ Critic Agent reviewing…*"
+            critique = call("You are a Critic Agent. Critique and improve:\n{d}", d=draft)
+            yield f"### 🔬 Research Agent\n\n{research}\n\n---\n### ✍️ Writer Agent\n\n{draft}\n\n---\n### 🔍 Critic Agent\n\n{critique}\n\n---\n*⏳ Synthesising…*"
+            final = call("You are a Synthesis Agent. Produce the final version incorporating critique.\nDraft: {d}\nCritique: {c}", d=draft, c=critique)
+            yield (
                 f"### 🔬 Research Agent\n\n{research}\n\n---\n"
                 f"### ✍️ Writer Agent\n\n{draft}\n\n---\n"
                 f"### 🔍 Critic Agent\n\n{critique}\n\n---\n"
@@ -191,12 +197,15 @@ def run_multi_agent(task, mode, provider, model, api_key, base_url, temperature)
             )
 
         elif mode == "debate":
-            side_a = chain("You are Agent A. Argue IN FAVOUR of this position with 3 strong points:\n{t}", t=task)
-            side_b = chain("You are Agent B. Argue AGAINST with 3 strong counter-arguments:\n{t}\nAgent A said: {a}", t=task, a=side_a)
-            rebut  = chain("Agent A's rebuttal to Agent B's arguments:\n{b}", b=side_b)
-            judge  = chain("You are a neutral Judge. Given both sides, provide a balanced consensus:\nFor: {a}\nAgainst: {b}\nRebuttal: {r}", a=side_a, b=side_b, r=rebut)
-
-            output = (
+            yield "*⏳ Agent A arguing…*"
+            side_a = call("You are Agent A. Argue IN FAVOUR of this position with 3 strong points:\n{t}", t=task)
+            yield f"### 🔵 Agent A (For)\n\n{side_a}\n\n---\n*⏳ Agent B countering…*"
+            side_b = call("You are Agent B. Argue AGAINST with 3 strong counter-arguments:\n{t}\nAgent A said: {a}", t=task, a=side_a)
+            yield f"### 🔵 Agent A (For)\n\n{side_a}\n\n---\n### 🔴 Agent B (Against)\n\n{side_b}\n\n---\n*⏳ Agent A rebutting…*"
+            rebut  = call("Agent A's rebuttal to Agent B's arguments:\n{b}", b=side_b)
+            yield f"### 🔵 Agent A (For)\n\n{side_a}\n\n---\n### 🔴 Agent B (Against)\n\n{side_b}\n\n---\n### 🔄 Agent A Rebuttal\n\n{rebut}\n\n---\n*⏳ Judge deliberating…*"
+            judge  = call("You are a neutral Judge. Given both sides, provide a balanced consensus:\nFor: {a}\nAgainst: {b}\nRebuttal: {r}", a=side_a, b=side_b, r=rebut)
+            yield (
                 f"### 🔵 Agent A (For)\n\n{side_a}\n\n---\n"
                 f"### 🔴 Agent B (Against)\n\n{side_b}\n\n---\n"
                 f"### 🔄 Agent A Rebuttal\n\n{rebut}\n\n---\n"
@@ -204,23 +213,23 @@ def run_multi_agent(task, mode, provider, model, api_key, base_url, temperature)
             )
 
         elif mode == "parallel":
-            # Simulate parallel specialised analysis
-            tech    = chain("Analyse the TECHNICAL aspects of:\n{t}", t=task)
-            biz     = chain("Analyse the BUSINESS aspects of:\n{t}", t=task)
-            ethical = chain("Analyse the ETHICAL aspects of:\n{t}", t=task)
-            synth   = chain("Synthesise these three analyses into a balanced report.\nTechnical: {te}\nBusiness: {bi}\nEthical: {et}", te=tech, bi=biz, et=ethical)
-
-            output = (
+            yield "*⏳ Technical Agent analysing…*"
+            tech    = call("Analyse the TECHNICAL aspects of:\n{t}", t=task)
+            yield f"### 💻 Technical Agent\n\n{tech}\n\n---\n*⏳ Business Agent analysing…*"
+            biz     = call("Analyse the BUSINESS aspects of:\n{t}", t=task)
+            yield f"### 💻 Technical Agent\n\n{tech}\n\n---\n### 💼 Business Agent\n\n{biz}\n\n---\n*⏳ Ethics Agent analysing…*"
+            ethical = call("Analyse the ETHICAL aspects of:\n{t}", t=task)
+            yield f"### 💻 Technical Agent\n\n{tech}\n\n---\n### 💼 Business Agent\n\n{biz}\n\n---\n### ⚖️ Ethics Agent\n\n{ethical}\n\n---\n*⏳ Synthesising…*"
+            synth   = call("Synthesise these three analyses into a balanced report.\nTechnical: {te}\nBusiness: {bi}\nEthical: {et}", te=tech, bi=biz, et=ethical)
+            yield (
                 f"### 💻 Technical Agent\n\n{tech}\n\n---\n"
                 f"### 💼 Business Agent\n\n{biz}\n\n---\n"
                 f"### ⚖️ Ethics Agent\n\n{ethical}\n\n---\n"
                 f"### 📋 Synthesis\n\n{synth}"
             )
 
-        return output
-
     except Exception as e:
-        return error_md(str(e))
+        yield error_md(str(e))
 
 
 def build_tab(model_components: dict):

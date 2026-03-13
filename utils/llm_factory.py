@@ -10,6 +10,9 @@ from typing import Any
 
 from config.settings import PROVIDERS
 
+# Module-level singleton — loaded once, reused forever (no re-download on every call)
+_embeddings_instance: Any = None
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # LLM factory
@@ -76,52 +79,38 @@ def get_llm(config: dict) -> Any:
 
 def get_embeddings(config: dict) -> Any:
     """
-    Return a LangChain embeddings model.
-    Falls back to sentence-transformers (local, no key) if provider cannot embed.
+    Return a LangChain embeddings model (singleton — loaded only once per process).
+    Uses sentence-transformers/all-MiniLM-L6-v2 (local HuggingFace) for ALL providers.
+    No API key needed — runs entirely on CPU.
+    The model is downloaded once to ~/.cache/huggingface/hub/ and reused on
+    subsequent calls; it is never re-downloaded unless the cache is cleared.
+
+    NOTE: Alibaba-NLP/gte-multilingual-base requires trust_remote_code=True and
+    its custom C extensions crash on Python 3.14 with "index out of bounds".
+    all-MiniLM-L6-v2 is the most battle-tested sentence-transformer model —
+    ~80 MB, no custom code, works on every Python version.
     """
-    provider = config.get("provider", "openai")
-    api_key  = config.get("api_key", "")
-    base_url = config.get("base_url", "http://localhost:11434")
+    global _embeddings_instance
+    if _embeddings_instance is not None:
+        return _embeddings_instance
 
-    if provider == "openai":
-        from langchain_openai import OpenAIEmbeddings
-        return OpenAIEmbeddings(
-            model="text-embedding-3-small",
-            openai_api_key=api_key,
-        )
-
-    elif provider == "google":
-        from langchain_google_genai import GoogleGenerativeAIEmbeddings
-        return GoogleGenerativeAIEmbeddings(
-            model="models/text-embedding-004",
-            google_api_key=api_key,
-        )
-
-    elif provider == "ollama":
-        from langchain_ollama import OllamaEmbeddings
-        return OllamaEmbeddings(
-            model="nomic-embed-text",
-            base_url=base_url,
-        )
-
-    else:
-        # Anthropic has no dedicated embedding API → use local sentence-transformers
-        return _local_embeddings()
-
-
-def _local_embeddings():
-    """Free, local embeddings via sentence-transformers (no API key needed)."""
     try:
-        from langchain_community.embeddings import HuggingFaceEmbeddings
-        return HuggingFaceEmbeddings(
-            model_name="all-MiniLM-L6-v2",
-            model_kwargs={"device": "cpu"},
-        )
+        from langchain_huggingface import HuggingFaceEmbeddings
     except ImportError:
-        raise ImportError(
-            "sentence-transformers is required for local embeddings. "
-            "Run: pip install sentence-transformers"
-        )
+        try:
+            from langchain_community.embeddings import HuggingFaceEmbeddings
+        except ImportError:
+            raise ImportError(
+                "HuggingFace embeddings package missing. "
+                "Run: pip install langchain-huggingface sentence-transformers"
+            )
+
+    _embeddings_instance = HuggingFaceEmbeddings(
+        model_name="sentence-transformers/all-MiniLM-L6-v2",
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={"normalize_embeddings": True},
+    )
+    return _embeddings_instance
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -153,14 +153,19 @@ def index_document(file_obj, text_fallback,
 def answer_question(question, k, show_sources,
                     provider, model, api_key, base_url, temperature):
     if "store" not in _rag_store:
-        return error_md("Index a document first.")
+        yield error_md("Index a document first.")
+        return
     config = {"provider": provider, "model": model, "api_key": api_key,
               "base_url": base_url, "temperature": temperature}
     ok, err = validate_config(config)
     if not ok:
-        return error_md(err)
+        yield error_md(err)
+        return
     if not question.strip():
-        return error_md("Enter a question.")
+        yield error_md("Enter a question.")
+        return
+
+    yield "*⏳ Retrieving and generating answer…*"
 
     try:
         from langchain_core.prompts import ChatPromptTemplate
@@ -190,10 +195,10 @@ def answer_question(question, k, show_sources,
             for doc, score in docs_with_scores:
                 preview = doc.page_content[:150].replace("\n", " ")
                 answer += f"- (score={score:.3f}) _{preview}…_\n"
-        return answer
+        yield answer
 
     except Exception as e:
-        return error_md(str(e))
+        yield error_md(str(e))
 
 
 def build_tab(model_components: dict):

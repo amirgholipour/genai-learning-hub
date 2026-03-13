@@ -95,8 +95,8 @@ from langchain_openai import ChatOpenAI
 from langchain_community.tools import DuckDuckGoSearchRun, WikipediaQueryRun
 from langchain_community.utilities import WikipediaAPIWrapper
 from langchain_core.tools import tool
-from langchain.agents import AgentExecutor, create_react_agent
-from langchain_core.prompts import PromptTemplate
+from langchain_core.messages import HumanMessage
+from langgraph.prebuilt import create_react_agent
 
 # ── Define tools ──────────────────────────────────────────────────────────────
 search    = DuckDuckGoSearchRun()
@@ -112,32 +112,17 @@ def calculator(expression: str) -> str:
 
 tools = [search, wikipedia, calculator]
 
-# ── Create ReAct agent ────────────────────────────────────────────────────────
-llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+# ── Create ReAct agent (LangGraph) ───────────────────────────────────────────
+llm   = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+agent = create_react_agent(llm, tools)
 
-REACT_PROMPT = PromptTemplate.from_template("""
-Answer the following question as best you can. You have access to these tools:
+result = agent.invoke({"messages": [HumanMessage(content="What is the GDP of France divided by its population?")]})
 
-{tools}
-
-Use the format:
-Thought: <your reasoning>
-Action: <tool name>
-Action Input: <tool input>
-Observation: <tool result>
-... (repeat as needed)
-Final Answer: <your answer>
-
-Begin!
-Question: {input}
-{agent_scratchpad}
-""")
-
-agent = create_react_agent(llm=llm, tools=tools, prompt=REACT_PROMPT)
-executor = AgentExecutor(agent=agent, tools=tools, verbose=True, max_iterations=10)
-
-result = executor.invoke({"input": "What is the GDP of France divided by its population?"})
-print(result["output"])
+# Extract final answer from the last AI message
+for msg in reversed(result["messages"]):
+    if hasattr(msg, "content") and not getattr(msg, "tool_calls", None):
+        print(msg.content)
+        break
 '''
 
 
@@ -147,14 +132,18 @@ def run_react_agent(task,
               "base_url": base_url, "temperature": temperature}
     ok, err = validate_config(config)
     if not ok:
-        return error_md(err)
+        yield error_md(err)
+        return
     if not task.strip():
-        return error_md("Enter a task for the agent.")
+        yield error_md("Enter a task for the agent.")
+        return
+
+    yield "*⏳ Initialising agent…*"
 
     try:
         from langchain_core.tools import tool
-        from langchain.agents import AgentExecutor, create_react_agent
-        from langchain_core.prompts import PromptTemplate
+        from langgraph.prebuilt import create_react_agent
+        from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 
         @tool
         def calculator(expression: str) -> str:
@@ -180,7 +169,6 @@ def run_react_agent(task,
 
         tools = [calculator, word_counter, current_date]
 
-        # Try to add web search (optional)
         try:
             from langchain_community.tools import DuckDuckGoSearchRun
             tools.append(DuckDuckGoSearchRun())
@@ -188,41 +176,39 @@ def run_react_agent(task,
             pass
 
         llm = get_llm({**config, "temperature": 0})
+        agent = create_react_agent(llm, tools)
 
-        tool_descriptions = "\n".join(
-            f"- {t.name}: {t.description}" for t in tools
-        )
-
-        REACT_PROMPT = PromptTemplate.from_template(
-            "Answer the question using the available tools.\n\n"
-            "Tools:\n{tools}\n\n"
-            "Tool names: {tool_names}\n\n"
-            "Format:\nThought: ...\nAction: <tool>\nAction Input: <input>\n"
-            "Observation: ...\n(repeat)\nFinal Answer: ...\n\n"
-            "Question: {input}\n{agent_scratchpad}"
-        )
-
-        agent    = create_react_agent(llm=llm, tools=tools, prompt=REACT_PROMPT)
-        executor = AgentExecutor(
-            agent=agent, tools=tools, verbose=False,
-            max_iterations=8, return_intermediate_steps=True,
-        )
-        result = executor.invoke({"input": task})
+        yield "*⏳ Running agent…*"
+        result = agent.invoke({"messages": [HumanMessage(content=task)]})
+        messages = result.get("messages", [])
 
         trace = ""
-        for i, (action, obs) in enumerate(result.get("intermediate_steps", []), 1):
-            trace += f"**Step {i}:**\n"
-            trace += f"- 🔧 Tool: `{action.tool}`\n"
-            trace += f"- 📥 Input: `{action.tool_input}`\n"
-            trace += f"- 📤 Observation: {str(obs)[:300]}\n\n"
+        step = 1
+        for msg in messages:
+            if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+                for tc in msg.tool_calls:
+                    trace += f"**Step {step}:**\n"
+                    trace += f"- 🔧 Tool: `{tc['name']}`\n"
+                    trace += f"- 📥 Input: `{tc['args']}`\n"
+                    step += 1
+            elif isinstance(msg, ToolMessage):
+                trace += f"- 📤 Observation: {str(msg.content)[:300]}\n\n"
 
-        return (
+        final_answer = ""
+        for msg in reversed(messages):
+            if isinstance(msg, AIMessage) and not getattr(msg, "tool_calls", None):
+                final_answer = msg.content
+                break
+        if not final_answer and messages:
+            final_answer = str(messages[-1].content)
+
+        yield (
             f"### 🧠 Agent Reasoning Trace\n\n{trace}"
-            f"---\n### ✅ Final Answer\n\n{result['output']}"
+            f"---\n### ✅ Final Answer\n\n{final_answer}"
         )
 
     except Exception as e:
-        return error_md(str(e))
+        yield error_md(str(e))
 
 
 def build_tab(model_components: dict):

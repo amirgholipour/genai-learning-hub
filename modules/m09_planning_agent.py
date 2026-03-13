@@ -5,6 +5,10 @@ import gradio as gr
 from utils.llm_factory import get_llm, validate_config
 from utils.ui_components import theory_card, code_card, error_md
 
+# ── Agent Memory state ────────────────────────────────────────────────────────
+_agent_mem_history:  dict[str, list] = {}  # session_id → LangChain message list
+_agent_entity_store: dict[str, dict] = {}  # session_id → {entity_name: description}
+
 THEORY = """
 ## 📋 Planning Agent (Plan-and-Execute)
 
@@ -137,9 +141,13 @@ def run_planning_agent(goal, provider, model, api_key, base_url, temperature):
               "base_url": base_url, "temperature": temperature}
     ok, err = validate_config(config)
     if not ok:
-        return error_md(err), ""
+        yield error_md(err), ""
+        return
     if not goal.strip():
-        return error_md("Enter a goal for the agent."), ""
+        yield error_md("Enter a goal for the agent."), ""
+        return
+
+    yield "*⏳ Planning steps…*", ""
 
     try:
         from langchain_core.prompts import ChatPromptTemplate
@@ -155,6 +163,7 @@ def run_planning_agent(goal, provider, model, api_key, base_url, temperature):
         steps = [l.strip() for l in plan_raw.strip().split("\n") if l.strip() and l[0].isdigit()]
 
         plan_md = "### 📋 Execution Plan\n\n" + "\n".join(f"- {s}" for s in steps)
+        yield plan_md, "*⏳ Executing steps…*"
 
         # Step 2: Execute each step
         exec_prompt = ChatPromptTemplate.from_template(
@@ -170,8 +179,10 @@ def run_planning_agent(goal, provider, model, api_key, base_url, temperature):
             result = exec_chain.invoke({"prev": prev, "step": step})
             results.append(result)
             trace += f"**Step {i}:** {step}\n\n> {result}\n\n---\n\n"
+            yield plan_md, trace
 
         # Step 3: Synthesise
+        yield plan_md, trace + "*⏳ Synthesising final answer…*"
         synth_prompt = ChatPromptTemplate.from_template(
             "Synthesise these step results into a coherent final answer for the original goal.\n\n"
             "Goal: {goal}\n\nStep Results:\n{results}"
@@ -182,46 +193,210 @@ def run_planning_agent(goal, provider, model, api_key, base_url, temperature):
         })
 
         trace += f"### ✅ Final Answer\n\n{final}"
-        return plan_md, trace
+        yield plan_md, trace
 
     except Exception as e:
-        return error_md(str(e)), ""
+        yield error_md(str(e)), ""
+
+
+def chat_with_agent_memory(user_msg, session_id, memory_type,
+                           provider, model, api_key, base_url, temperature, history):
+    """Agent Memory demo: buffer / summary / entity memory types."""
+    config = {"provider": provider, "model": model, "api_key": api_key,
+              "base_url": base_url, "temperature": temperature}
+    ok, err = validate_config(config)
+    if not ok:
+        history = history or []
+        history.append((user_msg, error_md(err)))
+        return history, history
+    if not user_msg.strip():
+        return history, history
+
+    try:
+        from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+        from langchain_core.prompts import ChatPromptTemplate
+        from langchain_core.output_parsers import StrOutputParser
+
+        llm    = get_llm(config)
+        parser = StrOutputParser()
+
+        if session_id not in _agent_mem_history:
+            _agent_mem_history[session_id] = []
+        msg_hist = _agent_mem_history[session_id]
+
+        if memory_type == "buffer":
+            context_messages = msg_hist[-20:]
+            sys_ctx = "You are a helpful AI assistant with full conversation memory."
+
+        elif memory_type == "summary":
+            if len(msg_hist) > 6:
+                recent = msg_hist[-4:]
+                to_sum = msg_hist[:-4]
+                sum_text = "\n".join(
+                    f"{'User' if isinstance(m, HumanMessage) else 'AI'}: {m.content[:100]}"
+                    for m in to_sum
+                )
+                summary = parser.invoke(llm.invoke([
+                    SystemMessage(content="Summarise this conversation in 2–3 sentences:"),
+                    HumanMessage(content=sum_text),
+                ]))
+                context_messages = [SystemMessage(content=f"Previous summary: {summary}")] + recent
+            else:
+                context_messages = msg_hist
+            sys_ctx = "You are a helpful AI assistant. Use the conversation summary for context."
+
+        elif memory_type == "entity":
+            entity_dict = _agent_entity_store.get(session_id, {})
+            entity_ctx  = "\n".join(f"- {k}: {v}" for k, v in entity_dict.items()) or "None yet."
+            sys_ctx = f"You are a helpful AI assistant. Known entities:\n{entity_ctx}"
+            context_messages = msg_hist[-4:]
+
+        else:
+            context_messages = msg_hist[-10:]
+            sys_ctx = "You are a helpful AI assistant."
+
+        messages = ([SystemMessage(content=sys_ctx)]
+                    + list(context_messages)
+                    + [HumanMessage(content=user_msg)])
+        response = parser.invoke(llm.invoke(messages))
+
+        # Entity extraction: update knowledge store after each exchange
+        if memory_type == "entity":
+            try:
+                import json
+                extract_prompt = (
+                    "Extract named entities (people, places, companies, products) from this text "
+                    "as a JSON dict {\"name\": \"brief description\"}. Return {} if none.\n\n"
+                    f"Text: {user_msg} {response}"
+                )
+                raw = (ChatPromptTemplate.from_template("{t}") | llm | StrOutputParser()).invoke(
+                    {"t": extract_prompt})
+                new_entities = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+                _agent_entity_store.setdefault(session_id, {}).update(new_entities)
+            except Exception:
+                pass
+
+        msg_hist.append(HumanMessage(content=user_msg))
+        msg_hist.append(AIMessage(content=response))
+
+        history = history or []
+        history.append((user_msg, response))
+        return history, history
+
+    except Exception as e:
+        history = history or []
+        history.append((user_msg, error_md(str(e))))
+        return history, history
+
+
+def clear_agent_memory(session_id):
+    _agent_mem_history.pop(session_id, None)
+    _agent_entity_store.pop(session_id, None)
+    return [], []
 
 
 def build_tab(model_components: dict):
-    gr.Markdown("# 📋 Planning Agent\n"
-                "_Decompose complex goals into executable steps — then execute them._")
+    gr.Markdown("# 📋 Planning Agent & Agent Memory\n"
+                "_Plan-and-Execute decomposition · Buffer, Summary, and Entity memory types._")
     theory_card(THEORY)
     code_card(CODE_EXAMPLE)
 
-    gr.Markdown("---\n## 🎮 Plan-and-Execute Demo")
+    gr.Markdown("---\n## 🎮 Demos")
 
-    with gr.Row():
-        with gr.Column(scale=1):
-            goal_input = gr.Textbox(
-                label="Goal / Complex Task",
-                placeholder=(
-                    "e.g. 'Write a report on the pros and cons of solar energy.'\n"
-                    "e.g. 'Create a study plan for learning Python in 30 days.'\n"
-                    "e.g. 'Design an onboarding flow for a new SaaS product.'"
-                ),
-                lines=5,
+    with gr.Tabs():
+        # ── Tab 1: Plan-and-Execute ───────────────────────────────────────────
+        with gr.Tab("Plan-and-Execute Agent"):
+            gr.Markdown("### Decompose complex goals into executable steps")
+            with gr.Row():
+                with gr.Column(scale=1):
+                    goal_input = gr.Textbox(
+                        label="Goal / Complex Task",
+                        placeholder=(
+                            "e.g. 'Write a report on the pros and cons of solar energy.'\n"
+                            "e.g. 'Create a study plan for learning Python in 30 days.'\n"
+                            "e.g. 'Design an onboarding flow for a new SaaS product.'"
+                        ),
+                        lines=5,
+                    )
+                    run_btn = gr.Button("▶ Plan & Execute", variant="primary")
+
+                with gr.Column(scale=1):
+                    plan_md = gr.Markdown(label="Plan")
+
+                with gr.Column(scale=2):
+                    trace_md = gr.Markdown(label="Execution Trace")
+
+            run_btn.click(
+                fn=run_planning_agent,
+                inputs=[
+                    goal_input,
+                    model_components["provider"], model_components["model"],
+                    model_components["api_key"], model_components["base_url"],
+                    model_components["temperature"],
+                ],
+                outputs=[plan_md, trace_md],
             )
-            run_btn = gr.Button("▶ Plan & Execute", variant="primary")
 
-        with gr.Column(scale=1):
-            plan_md = gr.Markdown(label="Plan")
+        # ── Tab 2: Agent Memory ───────────────────────────────────────────────
+        with gr.Tab("Agent Memory"):
+            gr.Markdown(
+                "### 🧠 Agent Memory Demo\n"
+                "_Compare how buffer, summary, and entity memory affect long conversations._"
+            )
 
-        with gr.Column(scale=2):
-            trace_md = gr.Markdown(label="Execution Trace")
+            mem_session_state = gr.State([])
+            mem_session_id    = gr.State("agent_mem_1")
 
-    run_btn.click(
-        fn=run_planning_agent,
-        inputs=[
-            goal_input,
-            model_components["provider"], model_components["model"],
-            model_components["api_key"], model_components["base_url"],
-            model_components["temperature"],
-        ],
-        outputs=[plan_md, trace_md],
-    )
+            with gr.Row():
+                with gr.Column(scale=1):
+                    mem_type_dd = gr.Dropdown(
+                        label="Memory Type",
+                        choices=[
+                            ("📋 Buffer (full history)", "buffer"),
+                            ("📝 Summary (compressed)", "summary"),
+                            ("👤 Entity (named entities)", "entity"),
+                        ],
+                        value="buffer",
+                    )
+                    gr.Markdown(
+                        "**Test strategy:**\n"
+                        "- **Buffer**: tells the bot your name, ask again 10 turns later\n"
+                        "- **Summary**: conversation is compressed after 3 turns\n"
+                        "- **Entity**: mention people/places — they're tracked across turns"
+                    )
+                    mem_clear_btn = gr.Button("🗑️ Clear Conversation", variant="secondary")
+
+                with gr.Column(scale=3):
+                    mem_chatbot   = gr.Chatbot(label="Agent Memory Chat", height=400)
+                    mem_msg_input = gr.Textbox(label="Message", placeholder="Type a message…")
+                    mem_send_btn  = gr.Button("Send", variant="primary")
+
+            mem_send_btn.click(
+                fn=chat_with_agent_memory,
+                inputs=[
+                    mem_msg_input, mem_session_id, mem_type_dd,
+                    model_components["provider"], model_components["model"],
+                    model_components["api_key"], model_components["base_url"],
+                    model_components["temperature"],
+                    mem_session_state,
+                ],
+                outputs=[mem_chatbot, mem_session_state],
+            ).then(lambda: "", outputs=[mem_msg_input])
+
+            mem_msg_input.submit(
+                fn=chat_with_agent_memory,
+                inputs=[
+                    mem_msg_input, mem_session_id, mem_type_dd,
+                    model_components["provider"], model_components["model"],
+                    model_components["api_key"], model_components["base_url"],
+                    model_components["temperature"],
+                    mem_session_state,
+                ],
+                outputs=[mem_chatbot, mem_session_state],
+            ).then(lambda: "", outputs=[mem_msg_input])
+
+            mem_clear_btn.click(
+                fn=clear_agent_memory,
+                inputs=[mem_session_id],
+                outputs=[mem_chatbot, mem_session_state],
+            )

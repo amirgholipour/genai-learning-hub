@@ -58,10 +58,10 @@ def model_selector_panel() -> tuple[dict, list]:
     def _on_provider_change(provider: str):
         info = PROVIDERS[provider]
         return (
-            gr.Dropdown(choices=info["models"], value=info["default_model"]),
-            gr.Textbox(label=info["key_label"], placeholder=info["key_placeholder"],
-                       value=""),
-            gr.Textbox(visible=info.get("needs_base_url", False)),
+            gr.update(choices=info["models"], value=info["default_model"]),
+            gr.update(label=info["key_label"], placeholder=info["key_placeholder"],
+                      value=""),
+            gr.update(visible=info.get("needs_base_url", False)),
         )
 
     provider_dd.change(

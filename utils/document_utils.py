@@ -76,12 +76,18 @@ def split_semantic(docs: list[Document], embeddings, breakpoint_threshold_type="
 # ─────────────────────────────────────────────────────────────────────────────
 
 def build_chroma_store(chunks: list[Document], embeddings, collection_name="demo"):
-    from langchain_community.vectorstores import Chroma
-    return Chroma.from_documents(
-        documents=chunks,
-        embedding=embeddings,
-        collection_name=collection_name,
-    )
+    """
+    Build an in-memory vector store from chunks.
+
+    NOTE: Originally used ChromaDB, but ChromaDB 1.x uses Pydantic v1
+    internally which crashes on Python 3.14 with:
+        "unable to infer type for attribute 'chroma_server_nofile'"
+    Switched to FAISS which has no Pydantic dependency and works on all
+    Python versions.  The function name is kept for backward-compatibility
+    with existing callers (collection_name is accepted but ignored).
+    """
+    from langchain_community.vectorstores import FAISS
+    return FAISS.from_documents(chunks, embeddings)
 
 
 def build_faiss_store(chunks: list[Document], embeddings):

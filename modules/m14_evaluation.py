@@ -152,14 +152,16 @@ def run_evaluation(q_raw, ctx_raw, answer_raw, gt_raw,
               "base_url": base_url, "temperature": temperature}
     ok, err = validate_config(config)
     if not ok:
-        return error_md(err), None
+        yield error_md(err), None
+        return
 
     questions = [l.strip() for l in q_raw.strip().split("\n") if l.strip()]
     answers   = [l.strip() for l in answer_raw.strip().split("\n") if l.strip()]
     contexts  = [[c.strip()] for c in ctx_raw.strip().split("\n") if c.strip()]
 
     if not questions or not answers:
-        return error_md("Provide at least one question and one answer."), None
+        yield error_md("Provide at least one question and one answer."), None
+        return
 
     # Pad to same length
     n = max(len(questions), len(answers), len(contexts))
@@ -167,10 +169,13 @@ def run_evaluation(q_raw, ctx_raw, answer_raw, gt_raw,
     while len(answers)   < n: answers.append(answers[-1])
     while len(contexts)  < n: contexts.append(contexts[-1])
 
+    yield "*⏳ Running RAGAS evaluation (this may take a minute)…*", None
+
     try:
         from datasets import Dataset
         from ragas import evaluate
-        from ragas.metrics import faithfulness, answer_relevancy, context_precision
+        from ragas.metrics import (faithfulness, answer_relevancy, context_precision,
+                                   context_recall, answer_correctness)
         from ragas.llms import LangchainLLMWrapper
         from ragas.embeddings import LangchainEmbeddingsWrapper
 
@@ -191,6 +196,8 @@ def run_evaluation(q_raw, ctx_raw, answer_raw, gt_raw,
         ragas_embs = LangchainEmbeddingsWrapper(embs)
 
         metrics = [faithfulness, answer_relevancy, context_precision]
+        if data.get("ground_truth"):
+            metrics += [context_recall, answer_correctness]
         result  = evaluate(dataset=dataset, metrics=metrics,
                            llm=ragas_llm, embeddings=ragas_embs)
 
@@ -223,12 +230,12 @@ def run_evaluation(q_raw, ctx_raw, answer_raw, gt_raw,
                 title="RAGAS Radar Chart",
                 paper_bgcolor="#1e1e2e", font_color="white", height=350,
             )
-            return md, fig
+            yield md, fig
         except Exception:
-            return md, None
+            yield md, None
 
     except Exception as e:
-        return error_md(str(e)), None
+        yield error_md(str(e)), None
 
 
 def build_tab(model_components: dict):

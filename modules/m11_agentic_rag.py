@@ -5,7 +5,7 @@ Module 7 — Agentic RAG (Router, Query Planning, Adaptive, CRAG, Self-Reflectiv
 import gradio as gr
 from utils.llm_factory import get_llm, get_embeddings, validate_config
 from utils.ui_components import theory_card, code_card, error_md
-from utils.document_utils import load_text_as_doc, split_recursive, build_chroma_store
+from utils.document_utils import load_uploaded_file, load_text_as_doc, split_recursive, build_chroma_store
 
 THEORY = """
 ## 🧠 Agentic RAG Systems
@@ -171,28 +171,61 @@ crag_app = graph.compile()
 result = crag_app.invoke({"query": "What is quantum entanglement?"})
 '''
 
-_doc_store_cache: dict = {}
+# Session-level cache for the indexed document (optional for most patterns)
+# "store" → FAISS vector store (populated after Step 1 indexing)
+_arag_store: dict = {}
 
 
-def _ensure_store(text, chunk_size, overlap, config):
-    key = f"{hash(text)}_{chunk_size}_{overlap}"
-    if key not in _doc_store_cache:
-        docs   = load_text_as_doc(text)
-        chunks = split_recursive(docs, chunk_size=chunk_size, chunk_overlap=overlap)
-        embs   = get_embeddings(config)
-        _doc_store_cache[key] = (build_chroma_store(chunks, embs, collection_name="arag"), chunks)
-    return _doc_store_cache[key]
-
-
-def run_agentic_rag(doc_text, question, pattern, chunk_size, overlap, k,
-                    provider, model, api_key, base_url, temperature):
+def index_document_arag(file_obj, text_fallback, chunk_size, overlap,
+                        provider, model, api_key, base_url, temperature):
+    """Index a document and cache the FAISS store. Document is optional for most patterns."""
     config = {"provider": provider, "model": model, "api_key": api_key,
               "base_url": base_url, "temperature": temperature}
     ok, err = validate_config(config)
     if not ok:
         return error_md(err)
+
+    # If both inputs are empty, clear any existing store
+    if (file_obj is None) and (not text_fallback.strip()):
+        _arag_store.pop("store", None)
+        return ("ℹ️ No document provided — store cleared.\n\n"
+                "Router, Query Planning, Self-Reflective, and Speculative patterns "
+                "will use LLM knowledge only.\n\n"
+                "**CRAG requires an indexed document.**")
+
+    try:
+        if file_obj is not None:
+            docs = load_uploaded_file(file_obj.name)
+        else:
+            docs = load_text_as_doc(text_fallback)
+
+        chunks = split_recursive(docs, chunk_size=chunk_size, chunk_overlap=overlap)
+        embs   = get_embeddings(config)
+        store  = build_chroma_store(chunks, embs, collection_name="arag")
+
+        _arag_store["store"] = store
+
+        return (f"✅ Indexed **{len(docs)} page(s)** → **{len(chunks)} chunks** "
+                f"(size={chunk_size}, overlap={overlap}).\n\n"
+                f"All 7 patterns are now active.")
+
+    except Exception as e:
+        return error_md(str(e))
+
+
+def run_agentic_rag(question, pattern, k,
+                    provider, model, api_key, base_url, temperature):
+    config = {"provider": provider, "model": model, "api_key": api_key,
+              "base_url": base_url, "temperature": temperature}
+    ok, err = validate_config(config)
+    if not ok:
+        yield error_md(err)
+        return
     if not question.strip():
-        return error_md("Enter a question.")
+        yield error_md("Enter a question.")
+        return
+
+    yield "*⏳ Processing…*"
 
     try:
         from langchain_core.prompts import ChatPromptTemplate
@@ -205,6 +238,7 @@ def run_agentic_rag(doc_text, question, pattern, chunk_size, overlap, k,
 
         RAG_PROMPT = "Answer using ONLY this context. If unknown say 'I don't know.'\n\nContext:\n{ctx}\n\nQuestion: {q}"
 
+        has_store = "store" in _arag_store
         output = ""
 
         # ── Router ─────────────────────────────────────────────────────────────
@@ -218,14 +252,15 @@ def run_agentic_rag(doc_text, question, pattern, chunk_size, overlap, k,
             if "direct" in route:
                 output += "**Answer (Direct LLM, no retrieval):**\n\n"
                 output += invoke("Answer concisely: {q}", q=question)
-            elif doc_text.strip():
-                store, _ = _ensure_store(doc_text, chunk_size, overlap, config)
-                docs = store.similarity_search(question, k=k)
-                ctx  = "\n\n".join(d.page_content for d in docs)
+            elif has_store:
+                store = _arag_store["store"]
+                docs  = store.similarity_search(question, k=k)
+                ctx   = "\n\n".join(d.page_content for d in docs)
                 output += "**Answer (RAG):**\n\n"
                 output += invoke(RAG_PROMPT, ctx=ctx, q=question)
             else:
-                output += "_No document provided. Set route to 'direct' or upload a doc._"
+                output += "**Answer (Direct LLM — no document indexed):**\n\n"
+                output += invoke("Answer concisely: {q}", q=question)
 
         # ── Query Planning ─────────────────────────────────────────────────────
         elif pattern == "query_planning":
@@ -238,8 +273,8 @@ def run_agentic_rag(doc_text, question, pattern, chunk_size, overlap, k,
                            if l.strip() and l[0].isdigit()]
             output += f"**📋 Sub-Queries Generated:**\n{sub_queries_raw}\n\n---\n\n"
 
-            if doc_text.strip():
-                store, _ = _ensure_store(doc_text, chunk_size, overlap, config)
+            if has_store:
+                store   = _arag_store["store"]
                 all_ctx = []
                 for sq in sub_queries:
                     docs = store.similarity_search(sq, k=2)
@@ -249,7 +284,7 @@ def run_agentic_rag(doc_text, question, pattern, chunk_size, overlap, k,
                 output += invoke(RAG_PROMPT, ctx=ctx, q=question)
             else:
                 answers = [invoke("Answer this sub-question: {q}", q=sq) for sq in sub_queries]
-                output += "**Synthesised Answer:**\n\n"
+                output += "**Synthesised Answer (LLM knowledge):**\n\n"
                 output += invoke(
                     "Synthesise these answers to answer the original question: {q}\n\nSub-answers: {a}",
                     q=question, a="\n".join(answers)
@@ -257,11 +292,13 @@ def run_agentic_rag(doc_text, question, pattern, chunk_size, overlap, k,
 
         # ── Corrective RAG (CRAG) ──────────────────────────────────────────────
         elif pattern == "crag":
-            if not doc_text.strip():
-                return error_md("CRAG requires a document to evaluate relevance against.")
-            store, _ = _ensure_store(doc_text, chunk_size, overlap, config)
-            docs = store.similarity_search(question, k=k)
-            ctx  = "\n\n".join(d.page_content for d in docs)
+            if not has_store:
+                yield error_md("CRAG requires an indexed document. Upload one in Step 1 · Index Document.")
+                return
+
+            store = _arag_store["store"]
+            docs  = store.similarity_search(question, k=k)
+            ctx   = "\n\n".join(d.page_content for d in docs)
 
             relevance = invoke(
                 "Are these documents relevant to the question? Reply 'yes' or 'no'.\n\nQuestion: {q}\nDocuments: {d}",
@@ -281,12 +318,12 @@ def run_agentic_rag(doc_text, question, pattern, chunk_size, overlap, k,
 
         # ── Self-Reflective RAG ────────────────────────────────────────────────
         elif pattern == "self_reflective":
-            if doc_text.strip():
-                store, _ = _ensure_store(doc_text, chunk_size, overlap, config)
-                docs = store.similarity_search(question, k=k)
-                ctx  = "\n\n".join(d.page_content for d in docs)
+            if has_store:
+                store = _arag_store["store"]
+                docs  = store.similarity_search(question, k=k)
+                ctx   = "\n\n".join(d.page_content for d in docs)
             else:
-                ctx = "No document provided."
+                ctx = "No document indexed."
 
             draft = invoke(RAG_PROMPT, ctx=ctx, q=question)
             output += f"**📝 Draft Answer:**\n\n{draft}\n\n---\n\n"
@@ -309,14 +346,14 @@ def run_agentic_rag(doc_text, question, pattern, chunk_size, overlap, k,
 
         # ── Speculative RAG ────────────────────────────────────────────────────
         elif pattern == "speculative":
-            if doc_text.strip():
-                store, _ = _ensure_store(doc_text, chunk_size, overlap, config)
-                docs = store.similarity_search(question, k=k)
-                ctx  = "\n\n".join(d.page_content for d in docs)
+            if has_store:
+                store = _arag_store["store"]
+                docs  = store.similarity_search(question, k=k)
+                ctx   = "\n\n".join(d.page_content for d in docs)
             else:
-                ctx = "No document provided."
+                ctx = "No document indexed."
 
-            # Drafter (same model, but fast/cheap prompt)
+            # Drafter (fast/cheap prompt)
             draft = invoke(
                 "DRAFT: Answer this quickly in 2–3 sentences.\n\nContext: {ctx}\nQuestion: {q}",
                 ctx=ctx, q=question
@@ -331,10 +368,56 @@ def run_agentic_rag(doc_text, question, pattern, chunk_size, overlap, k,
             )
             output += f"**✅ Verifier (careful) output:**\n\n{verified}"
 
-        return output or error_md("Unknown pattern.")
+        # ── Adaptive RAG ───────────────────────────────────────────────────────
+        elif pattern == "adaptive":
+            complexity = invoke(
+                "Classify the complexity of this question. Reply with exactly one word: "
+                "'simple', 'medium', or 'complex'.\n\nQuestion: {q}",
+                q=question
+            ).strip().lower()
+            output += f"**🎯 Complexity Classification:** `{complexity}`\n\n---\n\n"
+
+            if "simple" in complexity:
+                output += "**Answer (Direct LLM — no retrieval needed):**\n\n"
+                output += invoke("Answer this concisely: {q}", q=question)
+            elif has_store:
+                store = _arag_store["store"]
+                docs  = store.similarity_search(question, k=k)
+                ctx   = "\n\n".join(d.page_content for d in docs)
+                label = ("**Answer (Standard RAG):**\n\n" if "medium" in complexity
+                         else "**Answer (Iterative RAG):**\n\n")
+                output += label
+                output += invoke(RAG_PROMPT, ctx=ctx, q=question)
+            else:
+                output += "**Answer (Direct LLM — no document indexed):**\n\n"
+                output += invoke("Answer this as thoroughly as possible: {q}", q=question)
+
+        # ── Self-Route RAG ─────────────────────────────────────────────────────
+        elif pattern == "self_route":
+            decision = invoke(
+                "Can you answer this question accurately from your training knowledge alone? "
+                "Reply 'yes' or 'no' with a brief reason.\n\nQuestion: {q}",
+                q=question
+            )
+            output += f"**🛤️ Self-Routing Decision:**\n\n{decision}\n\n---\n\n"
+
+            if "yes" in decision.lower()[:20]:
+                output += "**Answer (Direct — retrieval skipped):**\n\n"
+                output += invoke("Answer accurately and concisely: {q}", q=question)
+            elif has_store:
+                store = _arag_store["store"]
+                docs  = store.similarity_search(question, k=k)
+                ctx   = "\n\n".join(d.page_content for d in docs)
+                output += "**Answer (RAG — retrieval chosen):**\n\n"
+                output += invoke(RAG_PROMPT, ctx=ctx, q=question)
+            else:
+                output += "**Answer (Direct — no document available):**\n\n"
+                output += invoke("Answer using your best knowledge, note uncertainty: {q}", q=question)
+
+        yield output or error_md("Unknown pattern.")
 
     except Exception as e:
-        return error_md(str(e))
+        yield error_md(str(e))
 
 
 def build_tab(model_components: dict):
@@ -345,38 +428,69 @@ def build_tab(model_components: dict):
 
     gr.Markdown("---\n## 🎮 Agentic RAG Demo")
 
-    with gr.Row():
-        with gr.Column(scale=1):
-            doc_text = gr.Textbox(
-                label="Document (optional for Router/Self-Reflective/Speculative)",
-                lines=8,
-                placeholder="Paste document text here (or leave blank for direct LLM answer)…",
-            )
-            question = gr.Textbox(label="Question", lines=3)
-            pattern_dd = gr.Dropdown(
-                label="Agentic RAG Pattern",
-                choices=[
-                    ("🔀 RAG Router",          "router"),
-                    ("📋 Query Planning RAG",  "query_planning"),
-                    ("🔧 Corrective RAG (CRAG)","crag"),
-                    ("🔍 Self-Reflective RAG", "self_reflective"),
-                    ("⚡ Speculative RAG",      "speculative"),
-                ],
-                value="crag",
-            )
+    with gr.Tabs():
+        with gr.Tab("Step 1 · Index Document (Optional)"):
             with gr.Row():
-                cs_sl = gr.Slider(100, 1000, step=50, value=400, label="Chunk Size")
-                ov_sl = gr.Slider(0, 200,  step=25, value=50,  label="Overlap")
-                k_sl  = gr.Slider(1, 8,    step=1,  value=3,   label="Top-K")
-            run_btn = gr.Button("▶ Run Agentic RAG", variant="primary")
+                with gr.Column():
+                    file_upload = gr.File(
+                        label="Upload PDF / DOCX / TXT",
+                        file_types=[".pdf", ".txt", ".docx", ".md"],
+                    )
+                    text_input = gr.Textbox(
+                        label="…or paste text directly",
+                        lines=8,
+                        placeholder="Optional — paste document text here…",
+                    )
+                    with gr.Row():
+                        cs_sl = gr.Slider(100, 1500, step=50, value=400, label="Chunk Size")
+                        ov_sl = gr.Slider(0, 300,  step=25, value=50,  label="Overlap")
+                    index_btn = gr.Button("📥 Index Document", variant="primary")
+                with gr.Column():
+                    index_status = gr.Markdown(
+                        "*Optional: index a document to enable RAG-based patterns.*\n\n"
+                        "**CRAG** requires a document. "
+                        "Router / Query Planning / Self-Reflective / Speculative "
+                        "work without one but improve with a document."
+                    )
 
-        with gr.Column(scale=2):
-            output_md = gr.Markdown()
+        with gr.Tab("Step 2 · Run Agentic RAG"):
+            with gr.Row():
+                with gr.Column(scale=1):
+                    question = gr.Textbox(label="Question", lines=3)
+                    pattern_dd = gr.Dropdown(
+                        label="Agentic RAG Pattern",
+                        choices=[
+                            ("🔀 RAG Router",           "router"),
+                            ("📋 Query Planning RAG",   "query_planning"),
+                            ("🎯 Adaptive RAG",         "adaptive"),
+                            ("🔧 Corrective RAG (CRAG)", "crag"),
+                            ("🔍 Self-Reflective RAG",  "self_reflective"),
+                            ("⚡ Speculative RAG",       "speculative"),
+                            ("🛤️ Self-Route RAG",       "self_route"),
+                        ],
+                        value="router",
+                    )
+                    k_sl = gr.Slider(1, 8, step=1, value=3, label="Top-K Chunks")
+                    run_btn = gr.Button("▶ Run Agentic RAG", variant="primary",
+                                       interactive=True)
+                with gr.Column(scale=2):
+                    output_md = gr.Markdown()
+
+    index_btn.click(
+        fn=index_document_arag,
+        inputs=[
+            file_upload, text_input, cs_sl, ov_sl,
+            model_components["provider"], model_components["model"],
+            model_components["api_key"], model_components["base_url"],
+            model_components["temperature"],
+        ],
+        outputs=[index_status],
+    )
 
     run_btn.click(
         fn=run_agentic_rag,
         inputs=[
-            doc_text, question, pattern_dd, cs_sl, ov_sl, k_sl,
+            question, pattern_dd, k_sl,
             model_components["provider"], model_components["model"],
             model_components["api_key"], model_components["base_url"],
             model_components["temperature"],

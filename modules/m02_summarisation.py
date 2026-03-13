@@ -75,36 +75,55 @@ Draft 2 + Chunk 3 ──► LLM ──► Final Summary
 
 CODE_EXAMPLE = '''
 from langchain_openai import ChatOpenAI
-from langchain.chains.summarize import load_summarize_chain
+from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.output_parsers import StrOutputParser
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_core.documents import Document
 
-llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3)
+llm   = ChatOpenAI(model="gpt-4o-mini", temperature=0.3)
+chain = llm | StrOutputParser()
 
 # ── Short doc: "stuff" strategy ───────────────────────────────────────────────
-chain_stuff = load_summarize_chain(llm, chain_type="stuff")
-docs = [Document(page_content="<your long text here>")]
-result = chain_stuff.invoke({"input_documents": docs})
-print(result["output_text"])
+summary = chain.invoke([
+    SystemMessage(content="Summarise the following text concisely."),
+    HumanMessage(content="<your long text here>"),
+])
+print(summary)
 
 # ── Long doc: "map_reduce" strategy ──────────────────────────────────────────
 splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=100)
 chunks = splitter.create_documents([long_text])
-chain_mr = load_summarize_chain(llm, chain_type="map_reduce")
-result = chain_mr.invoke({"input_documents": chunks})
-print(result["output_text"])
+
+# Map step: summarise each chunk independently
+map_summaries = []
+for chunk in chunks:
+    s = chain.invoke([
+        SystemMessage(content="Summarise this text excerpt concisely."),
+        HumanMessage(content=chunk.page_content),
+    ])
+    map_summaries.append(s)
+
+# Reduce step: combine chunk summaries into final summary
+final = chain.invoke([
+    SystemMessage(content="Combine these summaries into one coherent summary."),
+    HumanMessage(content="\\n\\n".join(map_summaries)),
+])
+print(final)
 
 # ── Custom prompt with refine strategy ────────────────────────────────────────
-from langchain_core.prompts import PromptTemplate
-
-refine_prompt = PromptTemplate.from_template("""
-You have an existing summary: {existing_answer}
-Refine it using the new context below:
-{text}
-Produce a concise, bullet-point summary.
-""")
-chain_refine = load_summarize_chain(llm, chain_type="refine",
-                                    refine_prompt=refine_prompt)
+current_summary = ""
+for i, chunk in enumerate(chunks):
+    if i == 0:
+        current_summary = chain.invoke([
+            SystemMessage(content="Summarise the following text as bullet points."),
+            HumanMessage(content=chunk.page_content),
+        ])
+    else:
+        current_summary = chain.invoke([
+            SystemMessage(content=f"Existing summary:\\n{current_summary}\\n\\n"
+                          "Refine it using the new context below. Keep bullet-point format."),
+            HumanMessage(content=chunk.page_content),
+        ])
+print(current_summary)
 '''
 
 
@@ -114,9 +133,11 @@ def run_summarisation(text, mode, strategy,
               "base_url": base_url, "temperature": temperature}
     ok, err = validate_config(config)
     if not ok:
-        return error_md(err)
+        yield error_md(err)
+        return
     if not text.strip():
-        return error_md("Please enter some text to summarise.")
+        yield error_md("Please enter some text to summarise.")
+        return
 
     MODE_PROMPTS = {
         "brief":    "Summarise the following text in 1–2 sentences only.",
@@ -126,31 +147,64 @@ def run_summarisation(text, mode, strategy,
     }
     instruction = MODE_PROMPTS.get(mode, MODE_PROMPTS["bullets"])
 
+    yield "*⏳ Summarising…*"
+
     try:
         from langchain_core.messages import SystemMessage, HumanMessage
         from langchain_core.output_parsers import StrOutputParser
         from langchain_text_splitters import RecursiveCharacterTextSplitter
-        from langchain_core.documents import Document
-        from langchain.chains.summarize import load_summarize_chain
 
         llm = get_llm(config)
+        chain = llm | StrOutputParser()
 
         if strategy == "stuff" or len(text) < 3000:
-            chain = llm | StrOutputParser()
             messages = [
                 SystemMessage(content=instruction),
                 HumanMessage(content=text),
             ]
-            return chain.invoke(messages)
-        else:
+            yield chain.invoke(messages)
+
+        elif strategy == "map_reduce":
             splitter = RecursiveCharacterTextSplitter(chunk_size=1500, chunk_overlap=150)
             chunks = splitter.create_documents([text])
-            chain = load_summarize_chain(llm, chain_type=strategy)
-            result = chain.invoke({"input_documents": chunks})
-            return result["output_text"]
+            yield f"*⏳ Map step: summarising {len(chunks)} chunks…*"
+            map_summaries = []
+            for chunk in chunks:
+                s = chain.invoke([
+                    SystemMessage(content="Summarise this text excerpt concisely."),
+                    HumanMessage(content=chunk.page_content),
+                ])
+                map_summaries.append(s)
+            combined = "\n\n".join(map_summaries)
+            yield "*⏳ Reduce step: combining summaries…*"
+            yield chain.invoke([
+                SystemMessage(content=instruction),
+                HumanMessage(content=combined),
+            ])
+
+        else:  # refine
+            splitter = RecursiveCharacterTextSplitter(chunk_size=1500, chunk_overlap=150)
+            chunks = splitter.create_documents([text])
+            current_summary = ""
+            for i, chunk in enumerate(chunks):
+                yield f"*⏳ Refine step {i + 1}/{len(chunks)}…*"
+                if i == 0:
+                    current_summary = chain.invoke([
+                        SystemMessage(content=instruction),
+                        HumanMessage(content=chunk.page_content),
+                    ])
+                else:
+                    current_summary = chain.invoke([
+                        SystemMessage(content=(
+                            f"You have an existing summary:\n{current_summary}\n\n"
+                            f"Refine it using the new context below. {instruction}"
+                        )),
+                        HumanMessage(content=chunk.page_content),
+                    ])
+            yield current_summary
 
     except Exception as e:
-        return error_md(str(e))
+        yield error_md(str(e))
 
 
 def build_tab(model_components: dict):
